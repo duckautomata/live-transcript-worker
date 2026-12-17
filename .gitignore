@@ -2,6 +2,7 @@ tmp/
 bin/
 models/
 cookies*.txt
+logs*/
 
 # Exclude all configurations except for the example.
 *.yaml

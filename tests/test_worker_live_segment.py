@@ -2,7 +2,7 @@ import logging
 import os
 import signal
 import subprocess
-from unittest.mock import MagicMock, call, mock_open
+from unittest.mock import MagicMock, call, mock_open, patch
 
 import pytest
 
@@ -44,12 +44,6 @@ def _run_monitor(worker, mocker, mtimes, duration=6.0):
     # `open` is patched only within the worker module's namespace (create=True),
     # so we don't disturb file access elsewhere during the test.
     mocker.patch(f"{MODULE}.open", mock_open(read_data=b"segment-data"), create=True)
-    # Each segment's file mtime is what anchors its timestamp. os.fstat is called
-    # once per segment, from the open handle.
-    mocker.patch(
-        f"{MODULE}.os.fstat",
-        side_effect=[MagicMock(st_mtime=m) for m in mtimes],
-    )
     mocker.patch(f"{MODULE}.StreamHelper.get_precise_duration", return_value=duration)
     mocker.patch(f"{MODULE}.StreamHelper.describe_codecs", return_value="video=h264, audio=aac")
     mocker.patch(f"{MODULE}.time.sleep")
@@ -60,7 +54,12 @@ def _run_monitor(worker, mocker, mtimes, duration=6.0):
     ytdlp_proc.poll.return_value = None
     ffmpeg_proc.poll.return_value = None
 
-    worker._monitor_segments(info, "/tmp/segdir", ytdlp_proc, ffmpeg_proc)
+    # Each segment's file mtime is what anchors its timestamp. os.fstat is called
+    # once per segment, from the open handle. This patches the real os module, and
+    # pytest's output capture calls os.fstat too, so undo it before the test returns
+    # (mocker would keep it active, and exhausted, until teardown).
+    with patch(f"{MODULE}.os.fstat", side_effect=[MagicMock(st_mtime=m) for m in mtimes]):
+        worker._monitor_segments(info, "/tmp/segdir", ytdlp_proc, ffmpeg_proc)
 
     return [call.args[0].audio_start_time for call in worker.queue.put.call_args_list]
 
