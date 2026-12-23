@@ -7,6 +7,16 @@ import pytest
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 
+@pytest.fixture(autouse=True)
+def fresh_worker_state():
+    """The state is one object shared by the whole process."""
+    from live_transcript_worker.worker_state import STATE
+
+    STATE.reset()
+    yield STATE
+    STATE.reset()
+
+
 @pytest.fixture
 def mock_config(mocker):
     """Mocks the Config class."""
