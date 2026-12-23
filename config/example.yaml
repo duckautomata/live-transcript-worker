@@ -7,6 +7,12 @@ server:
   # credential used by the live-transcript-server
   apiKey: ""
 
+  # This worker's name on the server, unique among your workers: 1-64 letters,
+  # digits, '-' or '_'. Needed for two workers to list the same channel: the
+  # server gives each channel to one of them and keeps the others as backups.
+  # Which one is preferred is set on the server.
+  worker_name: ""
+
   # url of the live-transcript-server
   url: https://example.com
 

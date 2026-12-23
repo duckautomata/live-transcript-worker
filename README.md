@@ -47,6 +47,17 @@ The worker will then receive a URL, start downloading the audio, and send chunks
 
 The processor will then take chunks off the queue, transcribe them, and then upload them to the server.
 
+### Sharing Channels With Other Workers
+Several workers can list the same channel. The server gives it to one of them at a time, and the rest stand by as backups: they do not poll or capture it. For this every worker needs its own `server.worker_name`. Which worker a channel prefers is set on the server, in its config or on its admin pages (see "Worker Assignment" in the live-transcript-server README).
+
+A stream belongs to the worker whose first line the server accepts, until it ends. Until then it can still go to a backup, so this worker:
+
+- runs the model once at startup and every time it is loaded. If that fails (a broken NVIDIA driver, usually), the worker keeps running, reports the problem in its heartbeat so that its channels go to other workers, and tries again every 10 minutes.
+- holds back the first lines of a stream until one chunk was transcribed, instead of sending empty ones. After 3 failures it tells the server that it cannot start the stream, and stops. Another worker gets it; if none can take it, the server marks it as offline and alerts you. A stream that starts muted is no failure: silence has nothing to transcribe, so its lines are sent at once.
+- stops a capture without lines when the server gives the channel to another worker.
+
+Without a `worker_name` the worker behaves as before, and must not share a channel with another one. Update the server before the workers.
+
 ### Types of Workers
 As of now, there is only one worker: MPEGFixedBitrateWorker. But there are more that will be added. Each worker has a set of pros and cons.
 

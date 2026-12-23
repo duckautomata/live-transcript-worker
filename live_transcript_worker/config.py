@@ -1,11 +1,32 @@
 import logging
 import os
+import re
 import sys
 from typing import Any
 
 import yaml
 
 logger = logging.getLogger(__name__)
+
+_WORKER_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+def worker_name(server_config: dict[str, Any]) -> str:
+    """This worker's name on the server, empty when it has none."""
+    return str(server_config.get("worker_name") or "").strip()
+
+
+def valid_worker_name(name: str) -> bool:
+    return _WORKER_NAME.fullmatch(name) is not None
+
+
+def server_headers(server_config: dict[str, Any]) -> dict[str, str]:
+    """The headers every request to the server carries."""
+    headers = {"X-API-Key": str(server_config.get("apiKey") or "").strip()}
+    name = worker_name(server_config)
+    if name:
+        headers["X-Worker-ID"] = name
+    return headers
 
 
 class Config:

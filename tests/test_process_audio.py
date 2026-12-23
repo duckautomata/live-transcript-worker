@@ -13,7 +13,8 @@ def mock_storage_process(mocker):
 
 @pytest.fixture
 def process_audio_instance(mock_storage_process, mock_config, mocker):
-    mocker.patch("live_transcript_worker.process_audio.WhisperModel")
+    model = mocker.patch("live_transcript_worker.process_audio.WhisperModel").return_value
+    model.transcribe.return_value = ([], MagicMock(duration=1.0))  # the check at startup
     ready_event = MagicMock()
     pa = ProcessAudio(ready_event)
     return pa

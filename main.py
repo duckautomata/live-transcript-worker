@@ -5,7 +5,7 @@ import sys
 import threading
 from logging.handlers import RotatingFileHandler
 
-from live_transcript_worker.config import Config
+from live_transcript_worker.config import Config, valid_worker_name, worker_name
 from live_transcript_worker.status_reporter import StatusReporter
 from live_transcript_worker.stream_watcher import StreamWatcher
 
@@ -77,6 +77,15 @@ def main():
     app_logger.info(f"Startup Version: {app_version}")
     app_logger.info(f"Built On: {build_date}")
 
+    name = worker_name(Config.get_server_config())
+    if name and not valid_worker_name(name):
+        app_logger.critical(f"server.worker_name must be 1-64 letters, digits, '-' or '_', got {name!r}")
+        sys.exit(1)
+    if name:
+        app_logger.info(f"This worker is '{name}' on the server")
+    else:
+        app_logger.warning("server.worker_name is not set. Set it on every worker before two of them list the same channel")
+
     stream_watcher = StreamWatcher()
     incoming_mode = stream_watcher.incoming_polling_enabled
     if incoming_mode:
@@ -94,10 +103,8 @@ def main():
             else:
                 stream_watcher.add(key, urls)
 
-    stream_watcher.start()
-
     status_reporter = StatusReporter(shutdown_event)
-    status_reporter.start()
+    stream_watcher.start(on_ready=status_reporter.start_and_wait)
 
     try:
         app_logger.info("Application started. Waiting for shutdown signal.")

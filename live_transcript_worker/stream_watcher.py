@@ -1,6 +1,7 @@
 import logging
 import random
 import time
+from collections.abc import Callable
 from queue import Empty, Queue
 from threading import Event, Thread
 
@@ -10,6 +11,7 @@ from live_transcript_worker.helper import StreamHelper
 from live_transcript_worker.process_audio import ProcessAudio
 from live_transcript_worker.storage import Storage
 from live_transcript_worker.worker import Worker
+from live_transcript_worker.worker_state import STATE
 
 logger = logging.getLogger(__name__)
 
@@ -20,13 +22,17 @@ class _CompositeStopEvent:
     their stop_event, so we don't need to implement set/clear/wait — that lets us
     OR the global stop_event with a per-key restart_event without touching the
     worker classes.
+
+    With a key, also reports True once the server gave the channel to another
+    worker, unless the stream already has a line from this one.
     """
 
-    def __init__(self, *events: Event):
+    def __init__(self, *events: Event, key: str = ""):
         self._events: tuple[Event, ...] = events
+        self._key = key
 
     def is_set(self) -> bool:
-        return any(e.is_set() for e in self._events)
+        return any(e.is_set() for e in self._events) or (self._key != "" and STATE.lost(self._key))
 
 
 class StreamWatcher:
@@ -115,8 +121,12 @@ class StreamWatcher:
         self.storage.create_paths(key)
         logger.debug(f"[{key}][add_incoming] successfully added thread")
 
-    def start(self):
-        """Starts all watcher threads."""
+    def start(self, on_ready: Callable[[], None] | None = None):
+        """Starts all watcher threads.
+
+        Args:
+            on_ready: called once the model was loaded and before anything is watched.
+        """
         if len(self.watcher_threads) == 0:
             logger.warning("No watchers created. Cannot start")
             return
@@ -124,6 +134,8 @@ class StreamWatcher:
 
         self.ready_event.wait()
         logger.info("system is in a ready state. Starting threads")
+        if on_ready is not None:
+            on_ready()
         if self.events_enabled:
             keys = sorted(self._restart_events.keys())
             Thread(target=self._events_listener, args=(keys,), daemon=True).start()
@@ -158,13 +170,14 @@ class StreamWatcher:
         """
         logger.info(f"[{key}][watcher] starting thread")
         restart_event = self._restart_events.setdefault(key, Event())
-        composite_stop = _CompositeStopEvent(self.stop_event, restart_event)
+        composite_stop = _CompositeStopEvent(self.stop_event, restart_event, key=key)
         worker = Worker(key, self.processing_queue, composite_stop)
         if not self.events_enabled:
             Thread(target=self._restart_poller, args=(key, restart_event), daemon=True).start()
 
         last_stream_id = ""
         next_url_checks: dict[str, float] = dict.fromkeys(urls, 0.0)
+        standing_by = False
         while not self.stop_event.is_set():
             if restart_event.is_set():
                 self._handle_restart(key, last_stream_id, restart_event)
@@ -172,6 +185,15 @@ class StreamWatcher:
                 # Re-check every URL immediately on the next iteration.
                 next_url_checks = dict.fromkeys(urls, 0.0)
                 continue
+
+            if not STATE.assigned(key):
+                # Another worker's channel. This one is its backup.
+                standing_by = True
+                time.sleep(1)
+                continue
+            if standing_by:
+                standing_by = False
+                next_url_checks = dict.fromkeys(urls, 0.0)
 
             soonest = min(next_url_checks.values()) if next_url_checks else time.time()
             if time.time() < soonest:
@@ -192,10 +214,10 @@ class StreamWatcher:
                     logger.info(
                         f'[{key}][watcher] stream "{info.stream_title}" id {info.stream_id} started at {info.start_time} using media {info.media_type}'
                     )
-                    self.storage.activate(info=info)
+                    if not self._capture(key, worker, info):
+                        last_stream_id = ""
+                        break
                     last_stream_id = info.stream_id
-                    worker.start(info)
-                    self.storage.deactivate(key, info.stream_id)
 
                     # If the worker exited because of a restart request, bail out
                     # of this for-loop so the while-top can reset state cleanly.
@@ -251,7 +273,7 @@ class StreamWatcher:
         logger.info(f"[{key}][watcher_incoming] starting thread")
         restart_event = self._restart_events.setdefault(key, Event())
         incoming_event = self._incoming_events.setdefault(key, Event())
-        composite_stop = _CompositeStopEvent(self.stop_event, restart_event)
+        composite_stop = _CompositeStopEvent(self.stop_event, restart_event, key=key)
         worker = Worker(key, self.processing_queue, composite_stop)
         if not self.events_enabled:
             Thread(target=self._restart_poller, args=(key, restart_event), daemon=True).start()
@@ -266,6 +288,7 @@ class StreamWatcher:
         # consecutive confirmed-offline counts per URL; reset on any non-offline result.
         offline_counts: dict[str, int] = {}
         next_incoming_poll = 0.0
+        standing_by = False
 
         while not self.stop_event.is_set():
             if restart_event.is_set():
@@ -275,6 +298,17 @@ class StreamWatcher:
                 offline_counts.clear()
                 next_incoming_poll = 0.0
                 continue
+
+            if not STATE.assigned(key):
+                # Another worker's channel. This one is its backup.
+                standing_by = True
+                time.sleep(1)
+                continue
+            if standing_by:
+                standing_by = False
+                next_url_checks.clear()
+                offline_counts.clear()
+                next_incoming_poll = 0.0
 
             # Refresh URL list from /incoming, either on a nudge from the
             # events listener or when the interval elapses. New URLs are
@@ -313,10 +347,10 @@ class StreamWatcher:
                     logger.info(
                         f'[{key}][watcher_incoming] stream "{info.stream_title}" id {info.stream_id} started at {info.start_time} using media {info.media_type}'
                     )
-                    self.storage.activate(info=info)
+                    if not self._capture(key, worker, info):
+                        last_stream_id = ""
+                        break
                     last_stream_id = info.stream_id
-                    worker.start(info)
-                    self.storage.deactivate(key, info.stream_id)
 
                     # If the worker exited because of a restart request, bail out
                     # of this for-loop so the while-top can reset state cleanly.
@@ -358,6 +392,24 @@ class StreamWatcher:
             time.sleep(0.5)
         logger.info(f"[{key}][watcher_incoming] out of loop stopping. Using last_stream_id to deactivate.")
         self.storage.deactivate(key, last_stream_id)
+
+    def _capture(self, key: str, worker: Worker, info: StreamInfoObject) -> bool:
+        """Captures a live stream until it ends. Returns False when it turned out
+        to be another worker's, which is then the one to end it."""
+        if self.storage.activate(info=info) is False:
+            return False
+        STATE.begin(key, info.stream_id, landed=self.storage.has_lines(key) is True)
+        try:
+            worker.start(info)
+            lost = STATE.lost(key)
+        finally:
+            STATE.end(key)
+        if lost:
+            logger.info(f"[{key}][watcher] left stream {info.stream_id}, which is not ours")
+            self.storage.set_not_live(key)
+            return False
+        self.storage.deactivate(key, info.stream_id)
+        return True
 
     def _handle_restart(self, key: str, last_stream_id: str, restart_event: Event) -> None:
         """Resets the watcher's per-key server state after a restart was signaled.
@@ -435,6 +487,10 @@ class StreamWatcher:
 
             events, cursor = result
             for key, flags in events.items():
+                if "assignment" in flags:
+                    # The channel was given to this worker or taken from it. The
+                    # answer to a queue read says which, and Storage records it.
+                    self.storage.get_incoming_urls(key)
                 if "restart" in flags and key in self._restart_events:
                     self._check_restart(key, self._restart_events[key])
                 if "incoming" in flags and key in self._incoming_events:
@@ -463,6 +519,7 @@ class StreamWatcher:
                 if self.processing_queue.qsize() >= 10:
                     logger.warning(f"[processor] queue size is getting large: {self.processing_queue.qsize()} >= 10")
             except Empty:
+                audio_processor.recheck()
                 if time.time() - last_queue_item_time > 10 * 60:  # 10 minutes
                     # Model will only be unloaded once. So there is no harm in calling it multiple times.
                     audio_processor.unload_model()

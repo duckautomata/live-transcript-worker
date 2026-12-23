@@ -14,8 +14,9 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-from live_transcript_worker.config import Config
+from live_transcript_worker.config import Config, server_headers
 from live_transcript_worker.custom_types import MediaUploadObject, StreamInfoObject
+from live_transcript_worker.worker_state import STATE
 
 logger = logging.getLogger(__name__)
 
@@ -38,8 +39,7 @@ class Storage(metaclass=SingletonMeta):
     def __init__(self):
         server_config = Config.get_server_config()
         self.__enable_request = server_config.get("enabled", False)
-        api_key = server_config.get("apiKey", "")
-        self.__headers = {"X-API-Key": api_key.strip()}
+        self.__headers = server_headers(server_config)
         self.__base_url = server_config.get("url", "http://localhost:8080")
 
         # Initialize persistent requests Session
@@ -84,7 +84,7 @@ class Storage(metaclass=SingletonMeta):
         if queue_path:
             os.makedirs(queue_path, exist_ok=True)
 
-    def activate(self, info: StreamInfoObject):
+    def activate(self, info: StreamInfoObject) -> bool:
         """Sets the active id to the stream provided and sends new info to server.
         If this is a new stream:
             then we reset the current state to the stream provided. And set status to live
@@ -93,6 +93,10 @@ class Storage(metaclass=SingletonMeta):
 
         Args:
             info (StreamInfoObject): stream info we want to activate.
+
+        Returns: False when the server says another worker has the stream, so it
+        must not be captured. True otherwise, also when the server could not be
+        reached: a later line brings it up to date.
         """
         start_time = time.time()
         active_id = self._get_active_id(info.key)
@@ -143,7 +147,12 @@ class Storage(metaclass=SingletonMeta):
                     timeout=(5, 10),  # (connect timeout, read timeout)
                 )
                 storage_time = time.time() - start_time
-                if response.status_code != 200:
+                if response.status_code == 423:
+                    logger.info(f"[{info.key}][activate][{(storage_time):.3f}] not capturing {info.stream_id}: {response.text.strip()}")
+                    STATE.refuse(info.key, info.stream_id)
+                    self.set_not_live(info.key)
+                    return False
+                if response.status_code not in (200, 208):
                     logger.warning(
                         f"[{info.key}][activate][{(storage_time):.3f}] Relay did not accept activation request. Response: {response.status_code} {response.text}"
                     )
@@ -151,6 +160,22 @@ class Storage(metaclass=SingletonMeta):
                     logger.info(f"[{info.key}][activate][{(storage_time):.3f}] Stream {info.stream_id} successfully activated")
             except requests.RequestException as e:
                 logger.error(f"[{info.key}][activate][{(storage_time):.3f}] Unable to send activation request to relay: {e}")
+        return True
+
+    def set_not_live(self, key: str):
+        """Records locally that the stream is over, without telling the server:
+        for a stream that is another worker's to end."""
+        data = self._file_to_dict(key)
+        data["isLive"] = False
+        self._dict_to_file(key, data)
+
+    def active_stream(self, key: str) -> str:
+        """The id of the stream the channel's lines are for."""
+        return self._get_active_id(key)
+
+    def has_lines(self, key: str) -> bool:
+        """Whether the channel's current stream has lines from this worker."""
+        return bool(self._file_to_dict(key).get("transcript"))
 
     def deactivate(self, key: str, stream_id: str):
         """Sets stream status to not live if the stream id is the same as the current active id. Then sends new info to server.
@@ -172,7 +197,7 @@ class Storage(metaclass=SingletonMeta):
                     timeout=(5, 10),  # (connect timeout, read timeout)
                 )
                 storage_time = time.time() - start_time
-                if response.status_code != 200:
+                if response.status_code not in (200, 208):  # 208: over already, or another worker's
                     logger.warning(
                         f"[{key}][deactivate][{(storage_time):.3f}] Relay did not accept deactivation request. Response: {response.status_code} {response.text}"
                     )
@@ -217,13 +242,18 @@ class Storage(metaclass=SingletonMeta):
                 if response.status_code == 409:
                     self.sync_server(key, data)
                     # Add media to queue after sync so that this line's media doesn't get missed.
-                    self._enqueue_media(key, stream_id, line["id"], raw_bytes)
+                    if STATE.may_send(key, stream_id):
+                        self._enqueue_media(key, stream_id, line["id"], raw_bytes)
+                elif response.status_code == 423:
+                    logger.warning(f"[{key}][add_new_line] stream {stream_id} is another worker's. Stopping its capture")
+                    STATE.refuse(key, stream_id)
                 elif response.status_code != 200:
                     logger.warning(
                         f"[{key}][add_new_line][{(storage_time):.3f}] Relay did not accept line request. Response: {response.status_code} {response.text}"
                     )
                 else:
                     logger.debug(f"[{key}][add_new_line][{(storage_time):.3f}] successfully sent {line}")
+                    STATE.land(key, stream_id)
                     # We need to enqueue after the line is sent so that the server bc the server needs the line to exist before it can add the media
                     self._enqueue_media(key, stream_id, line["id"], raw_bytes)
             except requests.RequestException as e:
@@ -251,13 +281,14 @@ class Storage(metaclass=SingletonMeta):
                 f.write(f"[{timestamp}] {' '.join(line_text)}\n")
             storage_time = time.time() - storage_start_time
             logger.debug(f"[{key}][add_new_line][{(storage_time):.3f}] successfully wrote {line}")
+            STATE.land(key, stream_id)
 
     def poll_events(self, keys: list[str], since: int, wait_seconds: int) -> tuple[dict[str, list[str]], int] | None:
         """Long-polls the server's GET /events endpoint for pending worker
         signals across all keys at once. The server holds the request open for
         up to wait_seconds and answers as soon as a signal is posted.
 
-        Returns ({key: ["incoming" | "restart", ...]}, cursor) on success —
+        Returns ({key: ["incoming" | "restart" | "assignment", ...]}, cursor) on success —
         the cursor must be echoed back as `since` on the next call so already
         reported incoming URLs aren't reported again. Returns ({}, since) when
         nothing was pending (204), and None when the request failed or the
@@ -299,6 +330,7 @@ class Storage(metaclass=SingletonMeta):
         """Fetches the list of pending stream URLs from the server's /incoming queue.
         Returns the URLs ordered oldest first, or [] if requests are disabled or the
         call fails. The endpoint is idempotent — call DELETE explicitly to remove.
+        The answer also says whether the channel is this worker's, which is recorded.
         """
         if not self.__enable_request:
             return []
@@ -311,7 +343,10 @@ class Storage(metaclass=SingletonMeta):
             )
             elapsed = time.time() - start_time
             if response.status_code == 200:
-                urls = response.json().get("urls", [])
+                body = response.json()
+                urls = body.get("urls", [])
+                if isinstance(body.get("assigned"), bool):
+                    STATE.note(key, body["assigned"])
                 if urls:
                     logger.debug(f"[{key}][get_incoming_urls][{elapsed:.3f}] received {len(urls)} URL(s)")
                 return urls
@@ -349,6 +384,10 @@ class Storage(metaclass=SingletonMeta):
             if response.status_code == 404:
                 logger.debug(f"[{key}][delete_incoming_url][{elapsed:.3f}] {url} already gone (404)")
                 return True
+            if response.status_code == 423:
+                logger.info(f"[{key}][delete_incoming_url][{elapsed:.3f}] {url} is another worker's to remove")
+                STATE.note(key, False)
+                return True
             if response.status_code == 403:
                 logger.error(f"[{key}][delete_incoming_url][{elapsed:.3f}] 403 forbidden — check apiKey in config")
             else:
@@ -376,6 +415,8 @@ class Storage(metaclass=SingletonMeta):
             elapsed = time.time() - start_time
             if response.status_code == 200:
                 return bool(response.json().get("pending", False))
+            elif response.status_code == 423:
+                logger.debug(f"[{key}][is_restart_requested][{elapsed:.3f}] the channel is another worker's")
             elif response.status_code == 403:
                 logger.error(f"[{key}][is_restart_requested][{elapsed:.3f}] 403 forbidden — check apiKey in config")
             elif response.status_code == 404:
@@ -405,7 +446,7 @@ class Storage(metaclass=SingletonMeta):
                 timeout=(5, 10),
             )
             elapsed = time.time() - start_time
-            if response.status_code in (200, 204, 404):
+            if response.status_code in (200, 204, 404, 423):  # 423: another worker's to handle
                 logger.info(f"[{key}][delete_restart_request][{elapsed:.3f}] cleared")
                 return True
             if response.status_code == 403:
@@ -418,6 +459,27 @@ class Storage(metaclass=SingletonMeta):
             logger.error(f"[{key}][delete_restart_request] request error: {e}")
 
         return False
+
+    def start_failed(self, key: str, reason: str) -> bool:
+        """Tells the server this worker cannot start the channel's live stream,
+        so that a backup gets it now rather than when our time for the first line
+        runs out. Returns False when the server is from before assignments: it
+        has no backups, so the stream stays ours.
+        """
+        if not self.__enable_request:
+            return False
+        try:
+            # No retry adapter: a server that does not know the call answers 404,
+            # which the adapter would retry for 14 seconds.
+            response = self.longpoll_session.post(
+                f"{self.__base_url_session}/{key}/start_failed",
+                json={"reason": reason[:300]},
+                timeout=(5, 10),
+            )
+            return response.status_code not in (404, 405)
+        except requests.RequestException as e:
+            logger.error(f"[{key}][start_failed] request error: {e}")
+            return True
 
     def sync_server(self, key: str, data):
         """Called when the server is out of sync and we need to reset the servers state.
@@ -437,12 +499,16 @@ class Storage(metaclass=SingletonMeta):
                     timeout=(5, 30),  # (connect timeout, read timeout)
                 )
                 storage_time = time.time() - start_time
-                if response.status_code != 200:
+                if response.status_code == 423:
+                    logger.warning(f"[{key}][sync_server] stream {data['streamId']} is another worker's. Stopping its capture")
+                    STATE.refuse(key, data["streamId"])
+                elif response.status_code != 200:
                     logger.warning(
                         f"[{key}][sync_server][{(storage_time):.3f}] Relay did not accept sync request. Response: {response.status_code} {response.text}"
                     )
                 else:
                     logger.info(f"[{key}][sync_server][{(storage_time):.3f}] Uploaded entire state to server")
+                    STATE.land(key, data["streamId"])
             except requests.RequestException as e:
                 logger.error(f"[{key}][sync_server][{(storage_time):.3f}] Unable to send sync request to relay: {e}")
 
@@ -647,8 +713,10 @@ class Storage(metaclass=SingletonMeta):
         for attempt in range(1, max_attempts + 1):
             try:
                 response = self.session.post(url, **kwargs)
-                if response.status_code in [200, 208, 409, 500] or attempt == max_attempts:
-                    return response  # success, already reported, out of sync, server error, or last attempt - let caller handle it
+                if response.status_code in [200, 208, 409, 423, 500] or attempt == max_attempts:
+                    return (
+                        response  # success, already reported, out of sync, not ours, server error, or last attempt - let caller handle it
+                    )
                 wait = 2**attempt
                 logger.warning(f"Request returned {response.status_code} (attempt {attempt}/{max_attempts}), retrying in {wait}s")
                 time.sleep(wait)
